@@ -1,11 +1,6 @@
 name: Build Azahar ARM64 runtime
 on:
   workflow_dispatch:
-  push:
-    branches: [trimui-brick]
-    paths:
-      - '.github/workflows/build-runtime-arm64.yml'
-      - 'scripts/trimui-brick/**'
 permissions:
   contents: read
 jobs:
