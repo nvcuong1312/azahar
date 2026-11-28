@@ -1,0 +1,44 @@
+name: Build Azahar ARM64 runtime
+on:
+  workflow_dispatch:
+  push:
+    branches: [trimui-brick]
+    paths:
+      - '.github/workflows/build-runtime-arm64.yml'
+      - 'scripts/trimui-brick/**'
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: trimui-cross
+          create-args: >-
+            gcc_linux-aarch64=14
+            gxx_linux-aarch64=14
+            sysroot_linux-aarch64=2.17
+            cmake=3.31
+            ninja
+            python=3.12
+          init-shell: bash
+          cache-environment: true
+      - name: Build and check ARM64 ABI
+        env:
+          BUILD_JOBS: 2
+        run: bash scripts/trimui-brick/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: azahar_jm-arm64-${{ github.sha }}
+          path: build-trimui-brick/azahar_jm-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
