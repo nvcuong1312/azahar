@@ -3,7 +3,9 @@
  */
 #define _GNU_SOURCE
 #include <SDL.h>
-#include <SDL_opengles2.h>
+#include <glad/glad.h>
+#include <SDL_vulkan.h>
+#include <libretro_vulkan.h>
 #include <libretro.h>
 #include <dlfcn.h>
 #include <limits.h>
@@ -25,6 +27,9 @@
  X(SDL_CreateRenderer) X(SDL_DestroyRenderer) X(SDL_CreateTexture) X(SDL_DestroyTexture) \
  X(SDL_UpdateTexture) X(SDL_RenderClear) X(SDL_RenderCopy) X(SDL_RenderPresent) \
  X(SDL_PollEvent) X(SDL_GetKeyboardState) X(SDL_GetMouseState) \
+ X(SDL_SetRenderDrawColor) X(SDL_RenderFillRect) X(SDL_SetWindowTitle) \
+ X(SDL_JoystickOpen) X(SDL_JoystickClose) X(SDL_JoystickGetAttached) X(SDL_JoystickInstanceID) \
+ X(SDL_JoystickGetButton) X(SDL_JoystickGetHat) X(SDL_JoystickGetAxis) X(SDL_JoystickNumAxes) X(SDL_JoystickNumButtons) X(SDL_JoystickNumHats) \
  X(SDL_NumJoysticks) X(SDL_IsGameController) X(SDL_GameControllerOpen) \
  X(SDL_GameControllerClose) X(SDL_GameControllerGetButton) X(SDL_GameControllerGetAxis) \
  X(SDL_GameControllerGetAttached) X(SDL_OpenAudioDevice) X(SDL_CloseAudioDevice) \
@@ -38,6 +43,9 @@
 #define DECL(f) static __typeof__(&f) p_##f;
 SDL_FUNCS(DECL)
 CORE_FUNCS(DECL)
+DECL(SDL_Vulkan_GetInstanceExtensions)
+DECL(SDL_Vulkan_CreateSurface)
+DECL(SDL_Vulkan_GetVkGetInstanceProcAddr)
 #undef DECL
 #define LOAD_SDL(f) do { *(void **)(&p_##f) = dlsym(sdl_lib, #f); \
  if (!p_##f) { fprintf(stderr,"Missing SDL symbol %s\n",#f); goto cleanup; } } while(0);
@@ -90,6 +98,7 @@ static SDL_GLContext context;
 static SDL_Renderer *renderer;
 static SDL_Texture *texture;
 static SDL_GameController *pad;
+static SDL_Joystick *raw_pad;
 static SDL_AudioDeviceID audio;
 static struct retro_hw_render_callback hw;
 static struct retro_system_av_info av;
@@ -97,6 +106,8 @@ static const struct retro_core_option_v2_definition *options;
 static const struct retro_core_option_definition *options_v1;
 static char data_dir[PATH_MAX];
 static const char *graphics = "OpenGL";
+static bool use_vk;
+static bool force_remap;
 static volatile sig_atomic_t stopped;
 static bool failed, hw_requested, presented;
 static GLuint fbo, color, depth;
@@ -155,6 +166,8 @@ static uintptr_t get_framebuffer(void) {
 static void set_geometry(const struct retro_game_geometry *g) {
     if (g->base_width && g->base_height) { frame_w=g->base_width; frame_h=g->base_height; }
 }
+#include "jm_vulkan.h"
+
 static bool environment(unsigned cmd,void *data) {
     switch(cmd) {
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
@@ -187,14 +200,21 @@ static bool environment(unsigned cmd,void *data) {
     case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int*)data=3; return true;
     case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return *(enum retro_pixel_format*)data==RETRO_PIXEL_FORMAT_XRGB8888;
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
-        *(enum retro_hw_context_type*)data=RETRO_HW_CONTEXT_OPENGLES3; return true;
+        *(enum retro_hw_context_type*)data=use_vk?RETRO_HW_CONTEXT_VULKAN:RETRO_HW_CONTEXT_OPENGLES3; return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER: {
         struct retro_hw_render_callback *h=data;
+        if(use_vk && h->context_type==RETRO_HW_CONTEXT_VULKAN){hw=*h;hw_requested=true;return true;}
         if (!context || (h->context_type!=RETRO_HW_CONTEXT_OPENGLES3 &&
                          h->context_type!=RETRO_HW_CONTEXT_OPENGLES_VERSION)) return false;
         h->get_current_framebuffer=get_framebuffer; h->get_proc_address=get_proc;
         hw=*h; hw_requested=true; return true;
     }
+    case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+        if(!use_vk)return false;
+        vk_negotiation=data;return true;
+    case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
+        if(!use_vk || !vk_iface.device)return false;
+        *(const struct retro_hw_render_interface_vulkan**)data=&vk_iface;return true;
     case RETRO_ENVIRONMENT_SET_GEOMETRY: set_geometry(data); return true;
     case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: av=*(struct retro_system_av_info*)data; set_geometry(&av.geometry);return true;
     case RETRO_ENVIRONMENT_SET_MESSAGE:
@@ -220,6 +240,7 @@ static void video(const void *pixels,unsigned w,unsigned h,size_t pitch) {
     if (!pixels || !w || !h || stopped) return;
     output_rect=fit_rect(w,h);
     if(pixels==RETRO_HW_FRAME_BUFFER_VALID) {
+        if(use_vk){if(!jm_vk_present(w,h)){failed=true;stopped=1;}else presented=true;return;}
         if (!fbo || w>fbw || h>fbh) return;
         GLint read=0,draw=0;
         p_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
@@ -255,54 +276,27 @@ static size_t audio_batch(const int16_t *samples,size_t frames) {
     return frames;
 }
 static void audio_sample(int16_t l,int16_t r) { int16_t s[2]={l,r};audio_batch(s,1); }
-static void scan_pad(void) {
-    if(pad && !p_SDL_GameControllerGetAttached(pad)){p_SDL_GameControllerClose(pad);pad=NULL;}
-    if(!pad) for(int i=0;i<p_SDL_NumJoysticks();i++)
-        if(p_SDL_IsGameController(i) && (pad=p_SDL_GameControllerOpen(i))) break;
-}
-static void input_poll(void) {
-    SDL_Event ev;
-    while(p_SDL_PollEvent(&ev)) {
-        if(ev.type==SDL_QUIT || (ev.type==SDL_KEYDOWN && ev.key.keysym.sym==SDLK_ESCAPE))stopped=1;
-        if(ev.type==SDL_CONTROLLERDEVICEADDED || ev.type==SDL_CONTROLLERDEVICEREMOVED)scan_pad();
-    }
-    if(pad && p_SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_START)
-           && p_SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_BACK)) stopped=1;
-}
+#include "jm_keymap.h"
+
 static int16_t input_state(unsigned port,unsigned device,unsigned index,unsigned id) {
     if(port) return 0;
     if(device==RETRO_DEVICE_JOYPAD) {
-        static const int btn[16]={
-            [RETRO_DEVICE_ID_JOYPAD_B]=SDL_CONTROLLER_BUTTON_A,
-            [RETRO_DEVICE_ID_JOYPAD_Y]=SDL_CONTROLLER_BUTTON_X,
-            [RETRO_DEVICE_ID_JOYPAD_SELECT]=SDL_CONTROLLER_BUTTON_BACK,
-            [RETRO_DEVICE_ID_JOYPAD_START]=SDL_CONTROLLER_BUTTON_START,
-            [RETRO_DEVICE_ID_JOYPAD_UP]=SDL_CONTROLLER_BUTTON_DPAD_UP,
-            [RETRO_DEVICE_ID_JOYPAD_DOWN]=SDL_CONTROLLER_BUTTON_DPAD_DOWN,
-            [RETRO_DEVICE_ID_JOYPAD_LEFT]=SDL_CONTROLLER_BUTTON_DPAD_LEFT,
-            [RETRO_DEVICE_ID_JOYPAD_RIGHT]=SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
-            [RETRO_DEVICE_ID_JOYPAD_A]=SDL_CONTROLLER_BUTTON_B,
-            [RETRO_DEVICE_ID_JOYPAD_X]=SDL_CONTROLLER_BUTTON_Y,
-            [RETRO_DEVICE_ID_JOYPAD_L]=SDL_CONTROLLER_BUTTON_LEFTSHOULDER,
-            [RETRO_DEVICE_ID_JOYPAD_R]=SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
-            [RETRO_DEVICE_ID_JOYPAD_L2]=-1,[RETRO_DEVICE_ID_JOYPAD_R2]=-1,
-            [RETRO_DEVICE_ID_JOYPAD_L3]=SDL_CONTROLLER_BUTTON_LEFTSTICK,
-            [RETRO_DEVICE_ID_JOYPAD_R3]=SDL_CONTROLLER_BUTTON_RIGHTSTICK};
-        static const SDL_Scancode keys[16]={
-            SDL_SCANCODE_Z,SDL_SCANCODE_A,SDL_SCANCODE_BACKSPACE,SDL_SCANCODE_RETURN,
-            SDL_SCANCODE_UP,SDL_SCANCODE_DOWN,SDL_SCANCODE_LEFT,SDL_SCANCODE_RIGHT,
-            SDL_SCANCODE_X,SDL_SCANCODE_S,SDL_SCANCODE_Q,SDL_SCANCODE_W,
-            SDL_SCANCODE_1,SDL_SCANCODE_2,SDL_SCANCODE_UNKNOWN,SDL_SCANCODE_UNKNOWN};
         if(id>=16)return 0;
-        const Uint8 *k=p_SDL_GetKeyboardState(NULL);
-        if(keys[id]!=SDL_SCANCODE_UNKNOWN && k[keys[id]])return 1;
-        if(!pad)return 0;
-        if(id==RETRO_DEVICE_ID_JOYPAD_L2 || id==RETRO_DEVICE_ID_JOYPAD_R2)
-            return p_SDL_GameControllerGetAxis(pad,id==RETRO_DEVICE_ID_JOYPAD_L2?SDL_CONTROLLER_AXIS_TRIGGERLEFT:SDL_CONTROLLER_AXIS_TRIGGERRIGHT)>16000;
-        return btn[id]>=0 && p_SDL_GameControllerGetButton(pad,(SDL_GameControllerButton)btn[id]);
+        return jm_button(id);
     }
-    if(device==RETRO_DEVICE_ANALOG && pad && id<=1 && index<=1)
-        return p_SDL_GameControllerGetAxis(pad,(SDL_GameControllerAxis)(index*2+id));
+    if(device==RETRO_DEVICE_ANALOG && id<=1 && index<=1) {
+        if(pad){
+            int16_t axis=p_SDL_GameControllerGetAxis(pad,(SDL_GameControllerAxis)(index*2+id));
+            if(axis>8000 || axis< -8000)return axis;
+        }
+        /* Brick has no analog stick: Menu + D-pad routes to Circle Pad. */
+        if(index==0 && jm_button(16)){
+            int minus=id==0?RETRO_DEVICE_ID_JOYPAD_LEFT:RETRO_DEVICE_ID_JOYPAD_UP;
+            int plus=id==0?RETRO_DEVICE_ID_JOYPAD_RIGHT:RETRO_DEVICE_ID_JOYPAD_DOWN;
+            return (int16_t)((jm_physical(map_codes[plus])-jm_physical(map_codes[minus]))*32767);
+        }
+        return 0;
+    }
     if(device==RETRO_DEVICE_POINTER && index==0 && output_rect.w>0 && output_rect.h>0) {
         int x,y;Uint32 buttons=p_SDL_GetMouseState(&x,&y);
         int dx=x-output_rect.x,dy=y-output_rect.y;
@@ -318,7 +312,8 @@ int main(int argc,char **argv) {
     int rc=1;bool sdl_ready=false,core_ready=false,game_loaded=false;
     void *sdl_lib=NULL,*core_lib=NULL;
     char executable[PATH_MAX],core_path[PATH_MAX];
-    if(argc!=2){fprintf(stderr,"Usage: azahar_jm ROM\n");return 2;}
+    if(argc!=2 && argc!=3){fprintf(stderr,"Usage: azahar_jm [--gles|--vulkan|--remap] ROM\n");return 2;}
+    if(argc==3){if(!strcmp(argv[1],"--gles"))graphics="OpenGL";else if(!strcmp(argv[1],"--vulkan"))graphics="Vulkan";else if(!strcmp(argv[1],"--remap"))force_remap=true;else return 2;argv[1]=argv[2];}
     if(access(argv[1],R_OK)!=0){perror(argv[1]);return 2;}
     ssize_t n=readlink("/proc/self/exe",executable,sizeof(executable)-1);
     if(n<=0 || n>=(ssize_t)sizeof(executable)-1)return 2;
@@ -330,17 +325,20 @@ int main(int argc,char **argv) {
     mkdir(data_dir,0755);
     if(access(data_dir,W_OK)!=0){perror(data_dir);return 2;}
     const char *mode=getenv("AZAHAR_JM_RENDERER");
-    if(mode && !strcmp(mode,"Software"))graphics="Software";
-    else if(mode && strcmp(mode,"OpenGL")){fprintf(stderr,"Unsupported renderer: %s\n",mode);return 2;}
+    if(mode && (argc==2 || force_remap)){if(!strcmp(mode,"Software")||!strcmp(mode,"OpenGL")||!strcmp(mode,"Vulkan"))graphics=mode;else {fprintf(stderr,"Unsupported renderer: %s\n",mode);return 2;}}
+    use_vk=!strcmp(graphics,"Vulkan");
     signal(SIGTERM,on_signal);signal(SIGINT,on_signal);
     const char *sdl=getenv("AZAHAR_JM_SDL");
     sdl_lib=dlopen(sdl?sdl:"libSDL2-2.0.so.0",RTLD_NOW|RTLD_LOCAL);
     if(!sdl_lib && !sdl)sdl_lib=dlopen("libSDL2.so",RTLD_NOW|RTLD_LOCAL);
     if(!sdl_lib){fprintf(stderr,"Firmware SDL2: %s\n",dlerror());goto cleanup;}
     SDL_FUNCS(LOAD_SDL)
-    if(p_SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)<0){fprintf(stderr,"SDL init: %s\n",p_SDL_GetError());goto cleanup;}
+    if(use_vk){LOAD_SDL(SDL_Vulkan_GetInstanceExtensions) LOAD_SDL(SDL_Vulkan_CreateSurface) LOAD_SDL(SDL_Vulkan_GetVkGetInstanceProcAddr)}
+    if(p_SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER|SDL_INIT_JOYSTICK)<0){fprintf(stderr,"SDL init: %s\n",p_SDL_GetError());goto cleanup;}
     sdl_ready=true;scan_pad();
-    bool want_gl=strcmp(graphics,"Software")!=0;
+    if(!jm_load_map() || force_remap){if(!jm_mapping_wizard())goto cleanup;}
+    if(stopped){rc=0;goto cleanup;}
+    bool want_gl=!strcmp(graphics,"OpenGL");
     if(want_gl){
         p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
         p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
@@ -348,14 +346,14 @@ int main(int argc,char **argv) {
         p_SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER,1);
     }
     window=p_SDL_CreateWindow("Azahar JM",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,400,480,
-        SDL_WINDOW_FULLSCREEN_DESKTOP|(want_gl?SDL_WINDOW_OPENGL:0));
+        SDL_WINDOW_FULLSCREEN_DESKTOP|(want_gl?SDL_WINDOW_OPENGL:use_vk?SDL_WINDOW_VULKAN:0));
     if(!window){fprintf(stderr,"SDL window: %s\n",p_SDL_GetError());goto cleanup;}
     if(want_gl) {
         context=p_SDL_GL_CreateContext(window);
         if(!context){fprintf(stderr,"SDL GLES context: %s\n",p_SDL_GetError());goto cleanup;}
         if(!load_gl())goto cleanup;
         p_SDL_GL_SetSwapInterval(1);
-    }else{
+    }else if(!use_vk){
         renderer=p_SDL_CreateRenderer(window,-1,SDL_RENDERER_ACCELERATED);
         if(!renderer)renderer=p_SDL_CreateRenderer(window,-1,SDL_RENDERER_SOFTWARE);
         if(!renderer){fprintf(stderr,"SDL renderer: %s\n",p_SDL_GetError());goto cleanup;}
@@ -372,8 +370,8 @@ int main(int argc,char **argv) {
     if(!p_retro_load_game(&info)){fprintf(stderr,"ROM load rejected\n");goto cleanup;}
     game_loaded=true;
     p_retro_get_system_av_info(&av);set_geometry(&av.geometry);
-    if(hw_requested){if(!hw.context_reset)goto cleanup;hw.context_reset();}
-    else if(want_gl){fprintf(stderr,"Core did not negotiate GLES\n");goto cleanup;}
+    if(hw_requested){if(!hw.context_reset)goto cleanup;if(use_vk && !jm_vk_init())goto cleanup;hw.context_reset();}
+    else if(want_gl || use_vk){fprintf(stderr,"Core did not negotiate GLES\n");goto cleanup;}
     p_retro_get_system_av_info(&av);set_geometry(&av.geometry);
     p_retro_set_controller_port_device(0,RETRO_DEVICE_JOYPAD);
     if(p_SDL_InitSubSystem(SDL_INIT_AUDIO)==0){
@@ -400,6 +398,8 @@ cleanup:
     if(core_ready)p_retro_deinit();
     if(audio)p_SDL_CloseAudioDevice(audio);
     if(pad)p_SDL_GameControllerClose(pad);
+    if(raw_pad)p_SDL_JoystickClose(raw_pad);
+    jm_vk_cleanup();
     if(texture)p_SDL_DestroyTexture(texture);
     if(renderer)p_SDL_DestroyRenderer(renderer);
     if(context){

@@ -19,7 +19,7 @@ and decrypted where required by upstream Azahar.
 
 The workflow uses a conda-forge AArch64 GCC 14 toolchain with an old target
 sysroot, not the Ubuntu 18.04 GCC 8 toolchain of the Rust Pocket Native project.
-Release build, Cortex-A53, no Qt, no Vulkan, no tests. The build checks ELF
+Release build, Cortex-A53, no Qt, both GLES and Vulkan, no tests. The build checks ELF
 architecture and glibc symbol versions (maximum 2.27, an initial conservative
 target to be confirmed on the actual Brick firmware). It records DT_NEEDED
 and symbol versions. No host ELF is executed on the handheld.
@@ -33,7 +33,7 @@ context and renders into an FBO, then blits to the window. It requests GLES
 firmware's actual SDL/EGL/PowerVR combination. AZAHAR_JM_RENDERER=Software
 is an explicit diagnostic path, not a performance target.
 AZAHAR_JM_SDL can point to a specific device SDL2 shared library.
-The default exit key is Escape or controller Start+Back.
+Escape or mapped Menu+Start exits.
 Current frontend is deliberately minimal: no JMLauncher menu registration,
 no power management, no direct proprietary fbdev/EGL fallback, no touch
 emulation for a non-touchscreen yet (mouse pointer supported), no save-state UI.
@@ -50,3 +50,17 @@ azahar_data/logs/azahar.log. It resumes EmulationStation on normal exit.
 - No claim of full speed on Cortex-A53 or 1 GB RAM.
 - The source and license notices are included for the fork; distribution
   must also provide the corresponding source as required by applicable GPL.
+
+## Renderer selection and first-run controls
+
+Use azahar-runtime.sh --gles TITLE_ID or azahar-runtime.sh --vulkan TITLE_ID.
+Both use the same azahar_jm executable and shared azahar_data/input-map.txt.
+The initial setup popup follows the Pocket Native workflow: 17 logical
+buttons, release to assign, hold two seconds to skip, duplicate rejection,
+atomic persistence. --remap TITLE_ID repeats setup. Menu+Start exits;
+Menu+D-pad acts as Circle Pad on the Brick. SDL keyboard/joystick inputs
+are captured before mapping; no JMLauncher changes are included.
+Vulkan uses SDL's Vulkan WSI and the original Libretro device negotiation,
+with a conservative synchronized GPU blit to the swapchain. It is an initial
+compatibility implementation, not a tuned renderer. No fallback from an
+explicit Vulkan selection to GLES is performed.

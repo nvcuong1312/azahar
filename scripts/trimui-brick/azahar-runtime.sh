@@ -3,6 +3,13 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 dir="$root/emulators/3ds"
+backend="${AZAHAR_JM_RENDERER:-OpenGL}"
+case "${1:-}" in
+    --gles) backend=OpenGL; shift ;;
+    --vulkan) backend=Vulkan; shift ;;
+    --remap) export AZAHAR_JM_REMAP=1; shift ;;
+esac
+export AZAHAR_JM_RENDERER="$backend"
 arg="${1:-}"
 if [[ "$arg" =~ ^[0-9A-Fa-f]{16}$ ]]; then
     game="$root/games/3ds/${arg^^}"
@@ -31,5 +38,9 @@ cd "$dir"
     uname -a
     grep -E '^(MemTotal|MemAvailable):' /proc/meminfo || true
     echo "ROM: $rom"
-    "$dir/azahar_jm" "$rom"
+    if [[ "${AZAHAR_JM_REMAP:-0}" = 1 ]]; then
+        "$dir/azahar_jm" --remap "$rom"
+    else
+        "$dir/azahar_jm" "$rom"
+    fi
 } >"$log" 2>&1

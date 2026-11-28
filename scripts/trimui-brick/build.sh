@@ -20,7 +20,7 @@ cmake -S "$root" -B "$build" -G Ninja \
   -DENABLE_WEB_SERVICE=OFF -DENABLE_SCRIPTING=OFF -DENABLE_GDBSTUB=OFF \
   -DENABLE_ROOM=OFF -DENABLE_ROOM_STANDALONE=OFF -DENABLE_TESTS=OFF \
   -DENABLE_CUBEB=OFF -DENABLE_OPENAL=OFF -DENABLE_LIBUSB=OFF \
-  -DENABLE_FFMPEG=OFF -DENABLE_OPENGL=ON -DENABLE_VULKAN=OFF \
+  -DENABLE_FFMPEG=OFF -DENABLE_OPENGL=ON -DENABLE_VULKAN=ON \
   -DENABLE_SOFTWARE_RENDERER=ON -DENABLE_LTO=OFF \
   -DCITRA_WARNINGS_AS_ERRORS=OFF -DCITRA_USE_PRECOMPILED_HEADERS=OFF
 cmake --build "$build" --target citra_libretro --parallel "$jobs"
@@ -29,7 +29,8 @@ install -m 755 "$build/bin/Release/azahar_libretro.so" "$target/azahar_libretro.
 "$CC" -std=gnu11 -O2 -mcpu=cortex-a53 -Wall -Wextra \
   -I"$root/externals/libretro-common/libretro-common/include" \
   -I"$root/externals/sdl2/SDL/include" \
-  "$root/scripts/trimui-brick/azahar_jm.c" -ldl -lm \
+  -I"$root/externals/glad/include" -I"$root/externals/vulkan-headers/include" \
+  "$root/scripts/trimui-brick/azahar_jm.c" -ldl -lm -pthread \
   -o "$target/azahar_jm"
 install -m 755 scripts/trimui-brick/azahar-runtime.sh "$out/scripts/azahar-runtime.sh"
 for f in "$target/azahar_jm" "$target/azahar_libretro.so"; do
