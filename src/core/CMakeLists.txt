@@ -582,3 +582,20 @@ endif()
 if (CITRA_USE_PRECOMPILED_HEADERS)
     target_precompile_headers(citra_core PRIVATE precompiled_headers.h)
 endif()
+
+# Downstream Linux handheld ABI host, deliberately independent of renderer.
+option(ENABLE_JM_AOT "Enable JM recompiled-title ABI integration" OFF)
+if (ENABLE_JM_AOT)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "JM AOT currently requires Linux")
+    endif()
+    target_compile_definitions(citra_core PUBLIC ENABLE_JM_AOT)
+    target_sources(citra_core PRIVATE
+        arm/jm_aot/abi.h
+        arm/jm_aot/title_library.h
+        arm/jm_aot/title_library.cpp
+        arm/jm_aot/cpu_context.h
+        arm/jm_aot/cpu_context.cpp
+    )
+    target_link_libraries(citra_core PRIVATE ${CMAKE_DL_LIBS})
+endif()

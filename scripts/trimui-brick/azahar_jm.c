@@ -365,6 +365,8 @@ int main(int argc,char **argv) {
     p_retro_set_environment(environment);p_retro_set_video_refresh(video);
     p_retro_set_audio_sample(audio_sample);p_retro_set_audio_sample_batch(audio_batch);
     p_retro_set_input_poll(input_poll);p_retro_set_input_state(input_state);
+    /* AOT discovery is a core-owned, session-local operation. */
+    if(setenv("AZAHAR_JM_AOT_PROBE","1",1)!=0){perror("AZAHAR_JM_AOT_PROBE");goto cleanup;}
     p_retro_init();core_ready=true;
     struct retro_game_info info={.path=argv[1]};
     if(!p_retro_load_game(&info)){fprintf(stderr,"ROM load rejected\n");goto cleanup;}

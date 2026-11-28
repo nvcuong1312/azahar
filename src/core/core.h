@@ -75,6 +75,11 @@ class AppLoader;
 namespace Core {
 
 class ARM_Interface;
+#ifdef ENABLE_JM_AOT
+namespace JmAot {
+class TitleLibrary;
+}
+#endif
 class ExclusiveMonitor;
 class Timing;
 
@@ -491,6 +496,10 @@ private:
 
     /// ARM11 CPU core
     std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
+#ifdef ENABLE_JM_AOT
+    // Own the native library for exactly the loaded session.
+    std::unique_ptr<JmAot::TitleLibrary> jm_aot_library;
+#endif
     ARM_Interface* running_core = nullptr;
 
     /// DSP core

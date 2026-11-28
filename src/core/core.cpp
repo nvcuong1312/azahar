@@ -14,6 +14,11 @@
 #include "common/settings.h"
 #include "common/tar_file.h"
 #include "core/arm/arm_interface.h"
+#ifdef ENABLE_JM_AOT
+#include <cstdlib>
+#include <filesystem>
+#include "core/arm/jm_aot/title_library.h"
+#endif
 #include "core/arm/exclusive_monitor.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/cam/cam.h"
@@ -519,6 +524,26 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
         }
     }
     kernel->SetCurrentProcess(process);
+#ifdef ENABLE_JM_AOT
+    // Only the handheld frontend opts in. Resolve the library from the actual
+    // ROM path so reset/chainloading cannot accidentally reuse another title.
+    jm_aot_library.reset();
+    if (std::getenv("AZAHAR_JM_AOT_PROBE")) {
+        const auto library_path = std::filesystem::path(filepath).parent_path() / "title.so";
+        std::string error;
+        jm_aot_library = JmAot::TitleLibrary::Open(library_path, error);
+        if (jm_aot_library) {
+            const auto entrypoint = process->codeset->entrypoint;
+            LOG_INFO(Core, "JM AOT ABI 7: title {:016X}, entry PC {:08X}, {} entries, {} CRO modules, fastmem={}, entry found={}",
+                     process->codeset->program_id, entrypoint, jm_aot_library->EntryCount(),
+                     jm_aot_library->ModuleCount(), jm_aot_library->NeedsFastmem(),
+                     jm_aot_library->Find(entrypoint) != nullptr);
+            LOG_WARNING(Core, "JM AOT probe only: native code execution is not enabled; CPU uses existing Azahar backend");
+        } else {
+            LOG_WARNING(Core, "JM AOT library unavailable: {} ({})", library_path.string(), error);
+        }
+    }
+#endif
     title_id = 0;
     if (app_loader->ReadProgramId(title_id) != Loader::ResultStatus::Success) {
         LOG_ERROR(Core, "Failed to find title id for ROM (Error {})",
@@ -822,6 +847,9 @@ void System::Shutdown(bool is_deserializing) {
     dsp_core.reset();
     kernel.reset();
     cpu_cores.clear();
+#ifdef ENABLE_JM_AOT
+    jm_aot_library.reset();
+#endif
     exclusive_monitor.reset();
     timing.reset();
 

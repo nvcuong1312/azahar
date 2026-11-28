@@ -64,3 +64,11 @@ Vulkan uses SDL's Vulkan WSI and the original Libretro device negotiation,
 with a conservative synchronized GPU blit to the swapchain. It is an initial
 compatibility implementation, not a tuned renderer. No fallback from an
 explicit Vulkan selection to GLES is performed.
+
+## Recompiled title support (in progress)
+
+The target is the same game.3ds + title.so export as Pocket Native. See
+[AOT checklist](AOT-CHECKLIST.md). The first phase loads and checks the
+ABI-7 library in the Azahar core and reports metadata. It **does not execute
+native title code yet**. The original Azahar CPU backend remains active for
+boot diagnostics. No changes to the exporter or renderer are needed in this phase.
